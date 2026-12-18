@@ -4,7 +4,7 @@
 [brrito]
 # The commit of autobrr/brrito that every build is compiled by. It has to be
 # on brrito's main branch.
-commit = "2b819ab844c101d705a48c88275fa6695e2e8fd6"
+commit = "57792af9a7d5fb7107b490b42e3c51015b787408"
 
 # [[release]]
 # recipe   = "qbittorrent"

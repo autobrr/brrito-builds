@@ -1,0 +1,196 @@
+name: build
+
+# Compiles what builds.toml lists and has no release yet, with `brrito build`
+# from the brrito commit the list pins, and publishes each as a GitHub
+# Release. A pull request gets the same builds and publishes nothing, so a
+# new entry is known to compile before it merges.
+on:
+  push:
+    branches: [main]
+    paths:
+      - builds.toml
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# bash by name runs with pipefail, so a failed `gh api` in front of a pipe
+# fails the step and is not read as "nothing is published".
+defaults:
+  run:
+    shell: bash
+
+# One run per branch at a time: two that publish side by side could both
+# find a release missing and both make it. A run on main that has started
+# is never cut off. One that waits gives way to a newer one, whose list
+# holds the same entries.
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  plan:
+    name: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      plan: ${{ steps.plan.outputs.plan }}
+      builds: ${{ steps.plan.outputs.builds }}
+      count: ${{ steps.plan.outputs.count }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: read what is published
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq --slurp 'add // []' > "$RUNNER_TEMP/releases.json"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/" | jq --slurp 'add // []' > "$RUNNER_TEMP/tags.json"
+      - name: plan
+        id: plan
+        run: |
+          python3 scripts/builds.py plan --releases "$RUNNER_TEMP/releases.json" --tags "$RUNNER_TEMP/tags.json" --out "$RUNNER_TEMP/plan.json"
+          {
+            echo "plan=$(jq --compact-output . "$RUNNER_TEMP/plan.json")"
+            echo "builds=$(jq --compact-output .builds "$RUNNER_TEMP/plan.json")"
+            echo "count=$(jq '.builds | length' "$RUNNER_TEMP/plan.json")"
+          } >> "$GITHUB_OUTPUT"
+      # A commit that is only in a fork, or on a branch nobody reviewed, has
+      # the same kind of hash and GitHub serves it under autobrr/brrito too.
+      - name: check that the commit is on brrito's main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          commit=$(jq --raw-output .brrito "$RUNNER_TEMP/plan.json")
+          status=$(gh api "repos/autobrr/brrito/compare/$commit...main" --jq .status)
+          case "$status" in
+            ahead | identical) echo "$commit is on main of autobrr/brrito" ;;
+            *)
+              echo "Error: $commit is not on main of autobrr/brrito (compared with main: $status)" >&2
+              exit 1
+              ;;
+          esac
+
+  build:
+    name: ${{ matrix.build.name }}
+    needs: plan
+    # An empty matrix fails a run, and an empty list is a good one.
+    if: needs.plan.outputs.count != '0'
+    runs-on: ${{ matrix.build.runner }}
+    # A static qBittorrent with Qt is the longest build known, about half
+    # an hour on four CPUs.
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        build: ${{ fromJSON(needs.plan.outputs.builds) }}
+    env:
+      BRRITO_COMMIT: ${{ fromJSON(needs.plan.outputs.plan).brrito }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: check out brrito
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: autobrr/brrito
+          ref: ${{ env.BRRITO_COMMIT }}
+          path: brrito
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: brrito/go.mod
+          # A cache another run filled would be part of what compiles brrito.
+          cache: false
+      # The program goes outside the checkout: Go stamps the commit into it
+      # and marks it modified for any file the commit does not hold, and the
+      # manifest of a build repeats both.
+      - name: build brrito
+        working-directory: brrito
+        run: |
+          test "$(git rev-parse HEAD)" = "$BRRITO_COMMIT"
+          CGO_ENABLED=0 go build -trimpath -buildvcs=true \
+            -ldflags "-s -w -X github.com/autobrr/brrito/internal/buildinfo.Version=$(git rev-parse --short=12 HEAD)" \
+            -o "$RUNNER_TEMP/brrito" ./cmd/brrito
+          "$RUNNER_TEMP/brrito" version
+      # The container builder runs Podman as root, 4.4 or later. The amd64
+      # image has it, and this covers one that does not.
+      - name: podman
+        run: |
+          if ! command -v podman >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install --yes podman
+          fi
+          sudo podman version
+      - name: brrito build
+        env:
+          BUILD: ${{ toJSON(matrix.build) }}
+        run: python3 scripts/builds.py build --build "$BUILD" --commit "$BRRITO_COMMIT" --brrito "$RUNNER_TEMP/brrito" --out-dir "$RUNNER_TEMP/out"
+      - name: keep the build log
+        if: failure()
+        run: |
+          mkdir "$RUNNER_TEMP/log"
+          sudo sh -c 'cp /var/lib/brrito/builds/*/*.log "$1" 2>/dev/null || true' sh "$RUNNER_TEMP/log"
+          sudo chmod -R a+rX "$RUNNER_TEMP/log"
+      - name: upload the build log
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: log-${{ matrix.build.artifact }}
+          path: ${{ runner.temp }}/log
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: upload the build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.build.artifact }}
+          path: ${{ runner.temp }}/out
+          if-no-files-found: error
+          retention-days: 7
+
+  # Publishes when every build of the run passed, so a release never goes out
+  # with an architecture or a variant missing. Not for a pull request, and
+  # not for a run started by hand on another branch, which builds only.
+  publish:
+    name: publish
+    needs: [plan, build]
+    if: >-
+      github.repository == 'autobrr/brrito-builds'
+      && github.event_name != 'pull_request'
+      && github.ref == 'refs/heads/main'
+      && needs.plan.outputs.count != '0'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      # Creates the releases and uploads to them.
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: build-*
+          path: ${{ runner.temp }}/artifacts
+      # A run started again later carries the plan of its first try. The
+      # list on main as it is now has to name the same releases still.
+      - name: read the list on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --header "Accept: application/vnd.github.raw" "repos/$GITHUB_REPOSITORY/contents/builds.toml?ref=main" > "$RUNNER_TEMP/builds.toml"
+      - name: collect the releases
+        env:
+          PLAN: ${{ needs.plan.outputs.plan }}
+        run: python3 scripts/builds.py collect --plan "$PLAN" --list "$RUNNER_TEMP/builds.toml" --artifacts "$RUNNER_TEMP/artifacts" --out "$RUNNER_TEMP/releases"
+      - name: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLAN: ${{ needs.plan.outputs.plan }}
+        run: |
+          mapfile -t tags < <(jq --raw-output '.releases[].tag' <<<"$PLAN")
+          for tag in "${tags[@]}"; do
+            scripts/publish.sh "$tag" "$RUNNER_TEMP/releases/$tag"
+          done

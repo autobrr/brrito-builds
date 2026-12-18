@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""A stand-in for the gh CLI that publish.sh's tests run it against. It
+keeps a repo's releases and tags in $GH_STUB/state.json and takes the few
+calls publish.sh makes.
+
+GH_STUB_RENAME=<from>=<to> renames uploaded files as GitHub does with a name
+it does not take. GH_STUB_CORRUPT=<suffix> serves the uploaded files of that
+suffix with other bytes. GH_STUB_FAIL=<text> fails the API calls whose method
+and path hold the text, or "release create". GH_STUB_NO_DRAFT=1 makes a
+release that is published at once, and GH_STUB_NO_PUBLISH=1 leaves a draft a
+draft.
+"""
+
+import json
+import os
+import sys
+
+root = os.environ["GH_STUB"]
+state_path = os.path.join(root, "state.json")
+
+
+def load():
+    with open(state_path, encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def save(state):
+    with open(state_path, "w", encoding="utf-8") as handle:
+        json.dump(state, handle)
+
+
+def flag(args, name):
+    return args[args.index(name) + 1] if name in args else None
+
+
+def api(args):
+    state = load()
+    method = flag(args, "--method") or "GET"
+    path = next(arg for arg in args if arg.startswith("repos/")).split("?")[0]
+    parts = path.split("/")[3:]
+
+    fail = os.environ.get("GH_STUB_FAIL")
+    if fail and fail in f"{method} {path}":
+        sys.exit(f"gh stub: told to fail {method} {path}")
+
+    if parts[:1] == ["contents"]:
+        with open(os.path.join(root, parts[1]), "rb") as handle:
+            sys.stdout.buffer.write(handle.read())
+    elif parts == ["releases"]:
+        json.dump(state["releases"], sys.stdout)
+    elif parts[:2] == ["releases", "assets"]:
+        with open(os.path.join(root, "blob-" + parts[2]), "rb") as handle:
+            sys.stdout.buffer.write(handle.read())
+    elif parts[0] == "releases" and parts[-1] == "assets":
+        release = next(r for r in state["releases"] if str(r["id"]) == parts[1])
+        json.dump(release["assets"], sys.stdout)
+    elif parts[0] == "releases" and method == "DELETE":
+        state["releases"] = [r for r in state["releases"] if str(r["id"]) != parts[1]]
+        save(state)
+    elif parts[0] == "releases" and method == "PATCH":
+        release = next(r for r in state["releases"] if str(r["id"]) == parts[1])
+        if flag(args, "--field") != "draft=false":
+            sys.exit("gh stub: PATCH without --field draft=false")
+        if os.environ.get("GH_STUB_NO_PUBLISH"):
+            print(f"true {release['tag_name']} https://example.invalid/{release['tag_name']}")
+            return
+        release["draft"] = False
+        state["tags"].append(release["tag_name"])
+        save(state)
+        print(f"false {release['tag_name']} https://example.invalid/{release['tag_name']}")
+    elif parts[:3] == ["git", "matching-refs", "tags"]:
+        prefix = "/".join(parts[3:])
+        json.dump([{"ref": "refs/tags/" + tag} for tag in state["tags"] if tag.startswith(prefix)], sys.stdout)
+    else:
+        sys.exit(f"gh stub: no answer for {method} {path}")
+
+
+def release_create(args):
+    state = load()
+    tag = args[0]
+    if "--draft" not in args:
+        sys.exit("gh stub: release create without --draft")
+    if any(r["tag_name"] == tag and not r["draft"] for r in state["releases"]):
+        sys.exit("gh stub: a release with that tag exists")
+    if os.environ.get("GH_STUB_FAIL") == "release create":
+        sys.exit("gh stub: told to fail release create")
+
+    files = []
+    skip = False
+    for arg in args[1:]:
+        if skip:
+            skip = False
+        elif arg in ("--repo", "--target", "--title", "--notes-file"):
+            skip = True
+        elif not arg.startswith("--"):
+            files.append(arg)
+
+    state["next"] += 1
+    draft = not os.environ.get("GH_STUB_NO_DRAFT")
+    release = {"id": state["next"], "tag_name": tag, "draft": draft, "assets": [], "target": flag(args, "--target")}
+    rename = os.environ.get("GH_STUB_RENAME")
+    for file in files:
+        with open(file, "rb") as handle:
+            data = handle.read()
+        name = os.path.basename(file)
+        if rename:
+            name = name.replace(*rename.split("=", 1))
+        state["next"] += 1
+        asset = state["next"]
+        release["assets"].append({"id": asset, "name": name, "size": len(data)})
+        corrupt = os.environ.get("GH_STUB_CORRUPT")
+        if corrupt and name.endswith(corrupt):
+            data = bytes(len(data))
+        with open(os.path.join(root, f"blob-{asset}"), "wb") as handle:
+            handle.write(data)
+    state["releases"].append(release)
+    save(state)
+
+
+def main(args):
+    with open(os.path.join(root, "calls.log"), "a", encoding="utf-8") as handle:
+        handle.write(" ".join(args) + "\n")
+    if args[0] == "api":
+        api(args[1:])
+    elif args[:2] == ["release", "create"]:
+        release_create(args[2:])
+    else:
+        sys.exit(f"gh stub: no answer for {' '.join(args)}")
+
+
+main(sys.argv[1:])

@@ -1,0 +1,13 @@
+# What this repo publishes. Each [[release]] is one GitHub Release, tagged
+# <recipe>-<version>-<number>. README.md has how to add one.
+
+[brrito]
+# The commit of autobrr/brrito that every build is compiled by. It has to be
+# on brrito's main branch.
+commit = "57792af9a7d5fb7107b490b42e3c51015b787408"
+
+# [[release]]
+# recipe   = "qbittorrent"
+# version  = "5.3.1"
+# number   = 1
+# variants = [{ libtorrent = "1.2" }, { libtorrent = "2.1" }]

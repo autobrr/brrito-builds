@@ -158,9 +158,11 @@ def check_entry(entry, where):
         # one release that name different ones cannot both be right.
         if set(variants) != names:
             raise Refused(f"{where}: every table in variants has to name the same variants")
-        key = format_variants(variants)
+        # The name joins names and values with dashes, and a value may hold
+        # one, so two different tables can come to the same name.
+        key = build_name(recipe, version, variants, "")
         if key in seen:
-            raise Refused(f"{where}: variants holds '{key}' twice")
+            raise Refused(f"{where}: variants holds '{format_variants(variants)}' twice, or two tables whose files would have one name")
         seen.add(key)
 
     tag = f"{recipe}-{version}-{number}"
@@ -405,6 +407,9 @@ def command_collect(args):
             f"missing {', '.join(missing) or 'none'}, not in the plan {', '.join(extra) or 'none'}"
         )
 
+    if args.list:
+        check_still_listed(plan, args.list)
+
     os.makedirs(args.out, exist_ok=True)
     if os.listdir(args.out):
         raise Refused(f"{args.out} is not empty")
@@ -424,9 +429,6 @@ def command_collect(args):
             manifest = build["name"] + ".manifest.json"
             sums[manifest] = sha256_file(os.path.join(directory, manifest))
 
-        if sorted(name for name in sums if name.endswith(".tar.gz")) != sorted(name + ".tar.gz" for name in release["builds"]):
-            raise Refused(f"{tag}: the builds collected are not the ones the release names")
-
         with open(os.path.join(directory, "checksums.txt"), "w", encoding="utf-8") as handle:
             for name in sorted(sums):
                 handle.write(f"{sums[name]}  {name}\n")
@@ -435,6 +437,20 @@ def command_collect(args):
             handle.write(notes(release, plan, sums))
 
         print(f"{tag}: {len(release['builds'])} builds collected")
+
+
+def check_still_listed(plan, path):
+    """Refuse a plan the list no longer backs. A run that is started again
+    days later carries the plan of its first try, and the list may have
+    changed since."""
+    commit, entries = load_list(path)
+    listed = {release["tag"]: sorted(build["name"] for build in release["builds"]) for release in entries}
+
+    if commit != plan["brrito"]:
+        raise Refused(f"the list now builds with brrito at {commit}, and this run built with {plan['brrito']}: start a new run")
+    for release in plan["releases"]:
+        if listed.get(release["tag"]) != sorted(release["builds"]):
+            raise Refused(f"the list no longer names {release['tag']} with the builds of this run: start a new run")
 
 
 def notes(release, plan, sums):
@@ -479,6 +495,7 @@ def main(argv):
     collect = commands.add_parser("collect", help="gather a run's builds into a directory per release")
     collect.add_argument("--plan", required=True, help="the plan, as JSON")
     collect.add_argument("--artifacts", required=True, help="a directory holding one directory per build")
+    collect.add_argument("--list", help="the list as it is now, which has to name the plan's releases still")
     collect.add_argument("--out", required=True)
     collect.set_defaults(run=command_collect)
 

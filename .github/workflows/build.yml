@@ -22,7 +22,9 @@ defaults:
     shell: bash
 
 # One run per branch at a time: two that publish side by side could both
-# find a release missing and both make it. A run on main is never cut off.
+# find a release missing and both make it. A run on main that has started
+# is never cut off. One that waits gives way to a newer one, whose list
+# holds the same entries.
 concurrency:
   group: build-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -172,15 +174,23 @@ jobs:
         with:
           pattern: build-*
           path: ${{ runner.temp }}/artifacts
+      # A run started again later carries the plan of its first try. The
+      # list on main as it is now has to name the same releases still.
+      - name: read the list on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --header "Accept: application/vnd.github.raw" "repos/$GITHUB_REPOSITORY/contents/builds.toml?ref=main" > "$RUNNER_TEMP/builds.toml"
       - name: collect the releases
         env:
           PLAN: ${{ needs.plan.outputs.plan }}
-        run: python3 scripts/builds.py collect --plan "$PLAN" --artifacts "$RUNNER_TEMP/artifacts" --out "$RUNNER_TEMP/releases"
+        run: python3 scripts/builds.py collect --plan "$PLAN" --list "$RUNNER_TEMP/builds.toml" --artifacts "$RUNNER_TEMP/artifacts" --out "$RUNNER_TEMP/releases"
       - name: publish
         env:
           GH_TOKEN: ${{ github.token }}
           PLAN: ${{ needs.plan.outputs.plan }}
         run: |
-          jq --raw-output '.releases[].tag' <<<"$PLAN" | while read -r tag; do
+          mapfile -t tags < <(jq --raw-output '.releases[].tag' <<<"$PLAN")
+          for tag in "${tags[@]}"; do
             scripts/publish.sh "$tag" "$RUNNER_TEMP/releases/$tag"
           done

@@ -166,6 +166,13 @@ class ListTest(unittest.TestCase):
             "variant value": (HEADER + entry + 'variants = [{ a = "1 --set builder=host" }]\n', "the value of variant 'a'"),
             "variant value with a plus": (HEADER + entry + 'variants = [{ a = "1+2" }]\n', "cannot be published yet"),
             "variant value as a number": (HEADER + entry + "variants = [{ a = 1 }]\n", "the value of variant 'a'"),
+            "variant value with a space": (HEADER + entry + 'variants = [{ a = "1 2" }]\n', "the value of variant 'a'"),
+            "variant value as an option": (HEADER + entry + 'variants = [{ a = "-x" }]\n', "the value of variant 'a'"),
+            "variant name as an option": (HEADER + entry + 'variants = [{ "-a" = "1" }]\n', "not a variant's name"),
+            "variant name with an equals sign": (HEADER + entry + 'variants = [{ "a=b" = "1" }]\n', "not a variant's name"),
+            "two tables with one name": (HEADER + entry + 'variants = [{ a = "x-b-y", b = "z" }, { a = "x", b = "y-b-z" }]\n', "would have one name"),
+            "unknown brrito key": (HEADER + 'branch = "main"\n', "unknown key 'branch'"),
+            "number too large": (HEADER + entry.replace("number = 1", "number = 10000"), "number has to be"),
             "variant twice": (HEADER + entry + 'variants = [{ a = "1" }, { a = "1" }]\n', "twice"),
             "variants that differ": (HEADER + entry + 'variants = [{ a = "1" }, { b = "1" }]\n', "the same variants"),
         }
@@ -173,9 +180,90 @@ class ListTest(unittest.TestCase):
             with self.subTest(name):
                 self.refused(text, message)
 
+    def test_published_release_with_more_builds(self):
+        published = {"rtorrent-0.16.29-2": ["rtorrent-0.16.29-amd64.tar.gz", "rtorrent-0.16.29-arm64.tar.gz", "rtorrent-0.16.29-x-1-amd64.tar.gz"]}
+        self.refused(HEADER + RTORRENT, "A published release is never changed", releases=published)
+
+    def test_largest_number_and_run(self):
+        entry = '[[release]]\nrecipe = "a"\nversion = "{n}"\nnumber = 9999\n'
+        plan = self.plan(HEADER + "".join(entry.format(n=n) for n in range(128)))
+        self.assertEqual(len(plan["builds"]), 256)
+        self.assertEqual(plan["releases"][0]["tag"], "a-0-9999")
+
     def test_too_many_builds(self):
         text = HEADER + "".join(f'[[release]]\nrecipe = "a"\nversion = "{n}"\nnumber = 1\n' for n in range(129))
         self.refused(text, "one run takes 256")
+
+
+class PlanCommandTest(unittest.TestCase):
+    """The plan command against what GitHub's API answers."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = tmp.name
+
+    def plan(self, text, releases, refs):
+        paths = {name: os.path.join(self.tmp, name) for name in ("builds.toml", "releases.json", "tags.json", "plan.json")}
+        with open(paths["builds.toml"], "w", encoding="utf-8") as handle:
+            handle.write(text)
+        with open(paths["releases.json"], "w", encoding="utf-8") as handle:
+            json.dump(releases, handle)
+        with open(paths["tags.json"], "w", encoding="utf-8") as handle:
+            json.dump([{"ref": ref} for ref in refs], handle)
+        done = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "scripts", "builds.py"), "plan", "--list", paths["builds.toml"],
+             "--releases", paths["releases.json"], "--tags", paths["tags.json"], "--out", paths["plan.json"]],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        plan = None
+        if done.returncode == 0:
+            with open(paths["plan.json"], encoding="utf-8") as handle:
+                plan = json.load(handle)
+        return done, plan
+
+    def release(self, draft=False, extra=()):
+        names = ["rtorrent-0.16.29-amd64", "rtorrent-0.16.29-arm64"]
+        assets = [{"name": name + suffix} for name in names for suffix in builds.SUFFIXES]
+        assets += [{"name": "checksums.txt"}] + [{"name": name} for name in extra]
+        return {"tag_name": "rtorrent-0.16.29-2", "draft": draft, "assets": assets}
+
+    def test_published(self):
+        done, plan = self.plan(HEADER + RTORRENT, [self.release()], ["refs/tags/rtorrent-0.16.29-2"])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(plan["published"], ["rtorrent-0.16.29-2"])
+        self.assertEqual(plan["builds"], [])
+        self.assertIn("published already", done.stdout)
+
+    def test_draft_is_not_published(self):
+        done, plan = self.plan(HEADER + RTORRENT, [self.release(draft=True)], [])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(plan["published"], [])
+        self.assertEqual(len(plan["builds"]), 2)
+
+    def test_tag_without_a_release(self):
+        done, _ = self.plan(HEADER + RTORRENT, [], ["refs/tags/rtorrent-0.16.29-2"])
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("has a tag rtorrent-0.16.29-2", done.stderr)
+
+    def test_other_tags_and_releases(self):
+        other = dict(self.release(), tag_name="rtorrent-0.16.29-1")
+        done, plan = self.plan(HEADER + RTORRENT, [other], ["refs/tags/rtorrent-0.16.29-1", "refs/tags/rtorrent-0.16.29-20"])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(len(plan["builds"]), 2)
+
+    def test_published_with_another_archive(self):
+        done, _ = self.plan(HEADER + RTORRENT, [self.release(extra=["rtorrent-0.16.29-x-1-amd64.tar.gz"])], [])
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("A published release is never changed", done.stderr)
+
+    def test_nothing_published(self):
+        done, plan = self.plan(HEADER, [], [])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(plan["builds"], [])
+        self.assertIn("nothing to build", done.stdout)
 
 
 class SetTest(unittest.TestCase):
@@ -276,9 +364,12 @@ class CollectTest(unittest.TestCase):
             if build["artifact"] not in skip:
                 write_set(os.path.join(self.artifacts, build["artifact"]), build, content=build["name"].encode())
 
-    def collect(self):
+    def collect(self, current=HEADER + QBITTORRENT + RTORRENT):
+        path = os.path.join(self.tmp, "current.toml")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(current)
         return subprocess.run(
-            [sys.executable, os.path.join(ROOT, "scripts", "builds.py"), "collect", "--plan", json.dumps(self.plan), "--artifacts", self.artifacts, "--out", self.out],
+            [sys.executable, os.path.join(ROOT, "scripts", "builds.py"), "collect", "--plan", json.dumps(self.plan), "--list", path, "--artifacts", self.artifacts, "--out", self.out],
             capture_output=True,
             text=True,
             check=False,
@@ -324,6 +415,26 @@ class CollectTest(unittest.TestCase):
         self.assertIn("qbittorrent 5.3.1, release 1.", notes)
         self.assertIn("| libtorrent=1.2 | arm64 | `qbittorrent-5.3.1-libtorrent-1.2-arm64.tar.gz` |", notes)
         self.assertIn(COMMIT, notes)
+
+    def test_list_changed_since_the_plan(self):
+        self.write_all()
+        cases = {
+            "entry gone": (HEADER + QBITTORRENT, "no longer names rtorrent-0.16.29-2"),
+            "variant added": (HEADER + RTORRENT + QBITTORRENT.replace("}]\n", '}, { libtorrent = "2.2" }]\n'), "no longer names qbittorrent-5.3.1-1"),
+            "commit moved": (HEADER.replace(COMMIT, "f" * 40) + QBITTORRENT + RTORRENT, "now builds with brrito at"),
+        }
+        for name, (current, message) in cases.items():
+            with self.subTest(name):
+                done = self.collect(current)
+                self.assertEqual(done.returncode, 1)
+                self.assertIn(message, done.stderr)
+                self.assertFalse(os.path.exists(self.out))
+
+    def test_list_with_more_entries(self):
+        self.write_all()
+        more = '[[release]]\nrecipe = "a"\nversion = "1"\nnumber = 1\n'
+        done = self.collect(HEADER + QBITTORRENT + RTORRENT + more)
+        self.assertEqual(done.returncode, 0, done.stderr)
 
     def test_one_architecture_missing(self):
         self.write_all(skip={"build-rtorrent-0.16.29-2-rtorrent-0.16.29-arm64"})
@@ -388,7 +499,7 @@ class BuildTest(unittest.TestCase):
             check=False,
         )
 
-    def writer(self, compiled=True, **change):
+    def writer(self, compiled=True, result="", **change):
         return (
             f"sys.path.insert(0, {os.path.dirname(os.path.abspath(__file__))!r})\n"
             "from builds_test import write_set\n"
@@ -396,8 +507,10 @@ class BuildTest(unittest.TestCase):
             f"digest = write_set(out, build, **{change!r})\n"
             "name = os.path.join(out, build['name'])\n"
             "print(json.dumps({'type': 'build'}))\n"
-            f"print(json.dumps({{'id': 'x', 'compiled': {compiled!r}, 'archive': name + '.tar.gz', 'checksum': name + '.tar.gz.sha256', "
-            "'manifest': name + '.manifest.json', 'sha256': digest, 'size': 7}))\n"
+            f"result = {{'id': 'x', 'compiled': {compiled!r}, 'archive': name + '.tar.gz', 'checksum': name + '.tar.gz.sha256', "
+            "'manifest': name + '.manifest.json', 'sha256': digest, 'size': 7}\n"
+            f"{result}\n"
+            "print(json.dumps(result))\n"
         )
 
     def test_arguments(self):
@@ -415,6 +528,21 @@ class BuildTest(unittest.TestCase):
         done = self.run_build(self.writer(compiled=False))
         self.assertEqual(done.returncode, 1)
         self.assertIn("did not compile", done.stderr)
+
+    def test_result_without_compiled(self):
+        done = self.run_build(self.writer(result="del result['compiled']"))
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("did not compile", done.stderr)
+
+    def test_result_naming_another_file(self):
+        done = self.run_build(self.writer(result="result['archive'] = '/tmp/other.tar.gz'"))
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("wrote its archive to /tmp/other.tar.gz", done.stderr)
+
+    def test_result_with_another_sha256(self):
+        done = self.run_build(self.writer(result="result['sha256'] = '0' * 64"))
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("reported the sha256", done.stderr)
 
     def test_modified_brrito(self):
         done = self.run_build(self.writer(brrito__modified=True))

@@ -47,13 +47,13 @@ The manifest names the sources, the builder image by digest and the brrito commi
 sha256sum --check --ignore-missing checksums.txt
 ```
 
-Every build runs on brrito's container builder, so its programs are static and run on every release brrito supports.
+Every build runs on brrito's container builder, never on the host builder, whose programs run on one release alone. A recipe's container build is the one written to run on every release brrito supports.
 
 ## Adding a release
 
 1. The recipe, with its `[source.build]` and the version's `[[version.build]]` in the lock, has to be on brrito's `main`.
 2. Open a pull request here that adds a `[[release]]` to `builds.toml`. If the recipe or the version is newer than `brrito.commit`, move the commit forward in the same pull request.
-3. The pull request compiles the new entry on both architectures and publishes nothing. A build that fails keeps its log as an artifact of the run.
+3. The pull request compiles every entry that has no release yet, on both architectures, and publishes nothing. A build that fails keeps its log as an artifact of the run.
 4. Once merged, the push to `main` compiles the entry again and publishes the release.
 
 `make plan` checks the list on your machine and prints what it would build. It needs Python 3.11 or later and nothing else.
@@ -96,11 +96,13 @@ That is a pull request to `autobrr/brrito` like any other pin. The version's `[[
 
 1. **plan** checks the list, asks GitHub which releases exist, and checks that the commit is on brrito's `main`. An empty list, or one whose releases all exist, ends the run here, green.
 2. **build** runs once per build, on `ubuntu-24.04` or `ubuntu-24.04-arm`. It compiles brrito at the pinned commit and runs `brrito build`. Then it checks the three files against the entry, the checksum and the commit, and that brrito compiled the build in this run.
-3. **publish** runs only on `main`, and only when every build passed. It makes each release as a draft, uploads the files, downloads them again to compare with `checksums.txt`, and then publishes the draft.
+3. **publish** runs only on `main`, and only when every build passed. It checks that the list on `main` still names the releases of the run. Then it makes each release as a draft, uploads the files, downloads every one again to compare it with the file it uploaded, and publishes the draft.
 
 A run on a pull request, or one started by hand on another branch, stops after **build**. Only **publish** can write to the repo.
 
-When a build fails, nothing is published from that run. Run the failed jobs again from the run's page. A run that failed while it published leaves a draft, and the next run removes it and makes the release again.
+When a build fails, nothing is published from that run. Run the failed jobs again from the run's page.
+
+A run that failed while it published may have published some of its releases, and left a draft of the one it failed on. Run the failed job again. It passes over a release that already holds the files of this run, removes the draft, and makes the rest. It removes any draft under a tag it is about to publish, so don't keep one of your own there.
 
 ## Development
 

@@ -101,16 +101,74 @@ class PublishTest(unittest.TestCase):
             ],
         )
 
+    def assert_untouched(self, before):
+        self.assertEqual(self.state(), before)
+        self.assertNotIn("release create", self.calls())
+        self.assertNotIn("DELETE", self.calls())
+        self.assertNotIn("PATCH", self.calls())
+
     def test_published_release_is_never_replaced(self):
         before = {"releases": [{"id": 1, "tag_name": TAG, "draft": False, "assets": []}], "tags": [TAG], "next": 100}
         self.save(before)
         done = self.publish()
         self.assertEqual(done.returncode, 1)
-        self.assertIn("is published already, and a published release is never replaced", done.stderr)
-        self.assertEqual(self.state(), before)
-        self.assertNotIn("release create", self.calls())
-        self.assertNotIn("DELETE", self.calls())
+        self.assertIn("is published already with other files, and a published release is never replaced", done.stderr)
+        self.assert_untouched(before)
+
+    def test_second_try_after_this_run_published(self):
+        self.assertEqual(self.publish().returncode, 0)
+        before = self.state()
+        os.remove(os.path.join(self.stub, "calls.log"))
+        done = self.publish()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("is published already with the files of this run", done.stdout)
+        self.assert_untouched(before)
+
+    def test_published_release_of_another_build(self):
+        self.assertEqual(self.publish().returncode, 0)
+        before = self.state()
+        os.remove(os.path.join(self.stub, "calls.log"))
+        for name in ("rtorrent-0.16.29-amd64.tar.gz", "rtorrent-0.16.29-amd64.tar.gz.sha256", "checksums.txt"):
+            with self.subTest(name):
+                path = os.path.join(self.dir, name)
+                with open(path, "rb") as handle:
+                    data = handle.read()
+                with open(path, "wb") as handle:
+                    handle.write(data[::-1])
+                done = self.publish()
+                with open(path, "wb") as handle:
+                    handle.write(data)
+                self.assertEqual(done.returncode, 1)
+                self.assertIn("never replaced", done.stderr)
+                self.assert_untouched(before)
+
+    def test_failed_call_publishes_nothing(self):
+        calls = [
+            "GET repos/autobrr/brrito-builds/releases",
+            "git/matching-refs",
+            "release create",
+            "/assets",
+            "releases/assets/",
+            "PATCH",
+        ]
+        for call in calls:
+            with self.subTest(call):
+                self.save({"releases": [], "tags": [], "next": 100})
+                done = self.publish(GH_STUB_FAIL=call)
+                self.assertEqual(done.returncode, 1)
+                self.assertNotIn("published", done.stdout)
+                self.assertEqual(self.state()["tags"], [])
+                self.assertTrue(all(release["draft"] for release in self.state()["releases"]))
+
+    def test_release_that_is_no_draft_after_making_it(self):
+        done = self.publish(GH_STUB_NO_DRAFT="1")
+        self.assertEqual(done.returncode, 1)
         self.assertNotIn("PATCH", self.calls())
+
+    def test_draft_that_stays_a_draft(self):
+        done = self.publish(GH_STUB_NO_PUBLISH="1")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("was not published", done.stderr)
 
     def test_published_release_beside_a_draft(self):
         before = {
@@ -151,17 +209,20 @@ class PublishTest(unittest.TestCase):
     def test_renamed_file_stays_a_draft(self):
         done = self.publish(GH_STUB_RENAME="0.16.29=0.16.29.x")
         self.assertEqual(done.returncode, 1)
-        self.assertIn("are not the ones uploaded", done.stderr)
+        self.assertIn("are not the ones of this run once uploaded", done.stderr)
         (release,) = self.state()["releases"]
         self.assertTrue(release["draft"])
         self.assertEqual(self.state()["tags"], [])
 
     def test_file_changed_in_the_upload_stays_a_draft(self):
-        done = self.publish(GH_STUB_CORRUPT="1")
-        self.assertEqual(done.returncode, 1)
-        self.assertIn("do not match checksums.txt", done.stderr)
-        (release,) = self.state()["releases"]
-        self.assertTrue(release["draft"])
+        for suffix in (".tar.gz", ".tar.gz.sha256", ".manifest.json", "checksums.txt"):
+            with self.subTest(suffix):
+                self.save({"releases": [], "tags": [], "next": 100})
+                done = self.publish(GH_STUB_CORRUPT=suffix)
+                self.assertEqual(done.returncode, 1)
+                self.assertIn("differs from the one of this run", done.stderr)
+                (release,) = self.state()["releases"]
+                self.assertTrue(release["draft"])
 
     def test_not_a_collected_release(self):
         os.remove(os.path.join(self.dir, "checksums.txt"))

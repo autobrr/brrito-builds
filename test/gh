@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""A stand-in for the gh CLI that publish.sh's tests run it against. It
+keeps a repo's releases and tags in $GH_STUB/state.json and takes the few
+calls publish.sh makes.
+
+GH_STUB_RENAME=<from>=<to> renames uploaded files as GitHub does with a name
+it does not take, and GH_STUB_CORRUPT=1 serves an uploaded archive with other
+bytes.
+"""
+
+import json
+import os
+import sys
+
+root = os.environ["GH_STUB"]
+state_path = os.path.join(root, "state.json")
+
+
+def load():
+    with open(state_path, encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def save(state):
+    with open(state_path, "w", encoding="utf-8") as handle:
+        json.dump(state, handle)
+
+
+def flag(args, name):
+    return args[args.index(name) + 1] if name in args else None
+
+
+def api(args):
+    state = load()
+    method = flag(args, "--method") or "GET"
+    path = next(arg for arg in args if arg.startswith("repos/")).split("?")[0]
+    parts = path.split("/")[3:]
+
+    if parts == ["releases"]:
+        json.dump(state["releases"], sys.stdout)
+    elif parts[:2] == ["releases", "assets"]:
+        with open(os.path.join(root, "blob-" + parts[2]), "rb") as handle:
+            sys.stdout.buffer.write(handle.read())
+    elif parts[0] == "releases" and parts[-1] == "assets":
+        release = next(r for r in state["releases"] if str(r["id"]) == parts[1])
+        json.dump(release["assets"], sys.stdout)
+    elif parts[0] == "releases" and method == "DELETE":
+        state["releases"] = [r for r in state["releases"] if str(r["id"]) != parts[1]]
+        save(state)
+    elif parts[0] == "releases" and method == "PATCH":
+        release = next(r for r in state["releases"] if str(r["id"]) == parts[1])
+        if flag(args, "--field") != "draft=false":
+            sys.exit("gh stub: PATCH without --field draft=false")
+        release["draft"] = False
+        state["tags"].append(release["tag_name"])
+        save(state)
+        print(f"false {release['tag_name']} https://example.invalid/{release['tag_name']}")
+    elif parts[:3] == ["git", "matching-refs", "tags"]:
+        prefix = "/".join(parts[3:])
+        json.dump([{"ref": "refs/tags/" + tag} for tag in state["tags"] if tag.startswith(prefix)], sys.stdout)
+    else:
+        sys.exit(f"gh stub: no answer for {method} {path}")
+
+
+def release_create(args):
+    state = load()
+    tag = args[0]
+    if "--draft" not in args:
+        sys.exit("gh stub: release create without --draft")
+    if any(r["tag_name"] == tag and not r["draft"] for r in state["releases"]):
+        sys.exit("gh stub: a release with that tag exists")
+
+    files = []
+    skip = False
+    for arg in args[1:]:
+        if skip:
+            skip = False
+        elif arg in ("--repo", "--target", "--title", "--notes-file"):
+            skip = True
+        elif not arg.startswith("--"):
+            files.append(arg)
+
+    state["next"] += 1
+    release = {"id": state["next"], "tag_name": tag, "draft": True, "assets": [], "target": flag(args, "--target")}
+    rename = os.environ.get("GH_STUB_RENAME")
+    for file in files:
+        with open(file, "rb") as handle:
+            data = handle.read()
+        name = os.path.basename(file)
+        if rename:
+            name = name.replace(*rename.split("=", 1))
+        state["next"] += 1
+        asset = state["next"]
+        release["assets"].append({"id": asset, "name": name, "size": len(data)})
+        if os.environ.get("GH_STUB_CORRUPT") and name.endswith(".tar.gz"):
+            data = bytes(len(data))
+        with open(os.path.join(root, f"blob-{asset}"), "wb") as handle:
+            handle.write(data)
+    state["releases"].append(release)
+    save(state)
+
+
+def main(args):
+    with open(os.path.join(root, "calls.log"), "a", encoding="utf-8") as handle:
+        handle.write(" ".join(args) + "\n")
+    if args[0] == "api":
+        api(args[1:])
+    elif args[:2] == ["release", "create"]:
+        release_create(args[2:])
+    else:
+        sys.exit(f"gh stub: no answer for {' '.join(args)}")
+
+
+main(sys.argv[1:])

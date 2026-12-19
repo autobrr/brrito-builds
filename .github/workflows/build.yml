@@ -80,7 +80,8 @@ jobs:
     if: needs.plan.outputs.count != '0'
     runs-on: ${{ matrix.build.runner }}
     # A static qBittorrent with Qt is the longest build known, about half
-    # an hour on four CPUs.
+    # an hour on four CPUs. The runner is the builder's: see RUNNERS in
+    # scripts/builds.py.
     timeout-minutes: 120
     strategy:
       fail-fast: false
@@ -116,8 +117,11 @@ jobs:
             -o "$RUNNER_TEMP/brrito" ./cmd/brrito
           "$RUNNER_TEMP/brrito" version
       # The container builder runs Podman as root, 4.4 or later. The amd64
-      # image has it, and this covers one that does not.
+      # image has it, and this covers one that does not. The host builder
+      # takes its toolchain from apt and needs no Podman, and Ubuntu 22.04's
+      # is 3.4.
       - name: podman
+        if: matrix.build.builder == 'container'
         run: |
           if ! command -v podman >/dev/null; then
             sudo apt-get update

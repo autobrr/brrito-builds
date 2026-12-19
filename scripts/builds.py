@@ -8,7 +8,9 @@ same on a laptop as on a runner.
   collect  gather the builds of a run into one directory per release, check
            them again, and write checksums.txt and the release notes
 
-It uses the standard library alone, which both runners have.
+It uses the standard library alone, which every runner has. Ubuntu 22.04's
+Python is 3.10, which has no tomllib, and the host builds run there: so
+build imports nothing newer, and only reading the list needs 3.11.
 """
 
 import argparse
@@ -19,7 +21,8 @@ import re
 import shutil
 import subprocess
 import sys
-import tomllib
+import tarfile
+import tempfile
 
 # A commit by its whole hash. A short one or a branch could come to name
 # other code.
@@ -37,14 +40,48 @@ RX_VARIANT = re.compile(r"[a-z][a-z0-9_]{0,31}")
 RX_VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 RX_VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}")
 
-# What brrito build takes through --set besides a variant. A build with
-# either is not what a release holds: builder=host links to one release's
-# libraries, and patches are a user's own.
+# What brrito build takes through --set besides a variant. Neither is a
+# variant of a release: the builder is the entry's own key, and patches are
+# a user's own.
 RESERVED = {"builder", "patches"}
 
-# The architectures and the runner each is compiled on. brrito build does
-# not cross-compile.
-RUNNERS = {"amd64": "ubuntu-24.04", "arm64": "ubuntu-24.04-arm"}
+# The builders, and the runner each compiles on per architecture. brrito
+# build does not cross-compile.
+#
+# The container builder's program is static, so the runner's release does
+# not matter. The host builder's links the libraries of the release it was
+# built on, and runs on a newer one only when those keep their old symbols,
+# as glibc, libstdc++ and OpenSSL 3 do. So it builds on the oldest release
+# brrito supports with GitHub runners for both architectures, Ubuntu 22.04,
+# whose glibc 2.35 is older than Debian 12's 2.36. Whether a recipe's host
+# build runs on the other releases is the recipe's to show before its entry
+# here names the host builder. GitHub retires its Ubuntu 22.04 runners on
+# 2027-04-17: https://github.com/actions/runner-images/issues/14254
+CONTAINER = "container"
+HOST = "host"
+RUNNERS = {
+    CONTAINER: {"amd64": "ubuntu-24.04", "arm64": "ubuntu-24.04-arm"},
+    HOST: {"amd64": "ubuntu-22.04", "arm64": "ubuntu-22.04-arm"},
+}
+
+# The release a host build is compiled on, as brrito names it from
+# /etc/os-release, and puts at the end of the build's file names.
+HOST_RELEASE = "ubuntu-22.04"
+
+# The newest symbol version a host build may need of each library, the
+# newest that every release brrito supports has: glibc 2.35 of Ubuntu
+# 22.04, the libstdc++ and libgcc_s of GCC 12 that Ubuntu 22.04 and Debian
+# 12 ship, and OpenSSL 3.0. A program linked to a newer one, say from a
+# runner image that took GCC from a PPA, fails to load on those releases,
+# and a published release cannot be replaced.
+OLDEST = {
+    "GLIBC": (2, 35),
+    "GLIBCXX": (3, 4, 30),
+    "CXXABI": (1, 3, 13),
+    "GCC": (12, 0, 0),
+    "OPENSSL": (3, 0, 0),
+}
+RX_NEEDED = re.compile(r"\bName: (" + "|".join(OLDEST) + r")_([0-9]+(?:\.[0-9]+)*)\b")
 
 SUFFIXES = (".tar.gz", ".tar.gz.sha256", ".manifest.json")
 
@@ -68,12 +105,15 @@ def only_keys(table, allowed, where):
         raise Refused(f"{where}: unknown key '{extra[0]}'")
 
 
-def build_name(recipe, version, variants, arch):
-    """The name brrito build gives the files of a container build."""
+def build_name(recipe, version, variants, arch, release=""):
+    """The name brrito build gives the files of a build. A host build's ends
+    with the release it was compiled on."""
     parts = [recipe, version]
     for name in sorted(variants):
         parts += [name, variants[name]]
     parts.append(arch)
+    if release:
+        parts.append(release)
     return "-".join(parts)
 
 
@@ -83,6 +123,12 @@ def format_variants(variants):
 
 def load_list(path):
     """Read and check the list. Returns the commit and the releases."""
+    # Here and not at the top, see the docstring of the module.
+    try:
+        import tomllib
+    except ImportError as err:
+        raise Refused(f"reading {path} needs Python 3.11 or later, for tomllib") from err
+
     try:
         with open(path, "rb") as handle:
             data = tomllib.load(handle)
@@ -116,7 +162,7 @@ def load_list(path):
 
 
 def check_entry(entry, where):
-    only_keys(entry, {"recipe", "version", "number", "variants"}, where)
+    only_keys(entry, {"recipe", "version", "number", "variants", "builder"}, where)
 
     recipe = entry.get("recipe")
     if not full(RX_RECIPE, recipe):
@@ -137,6 +183,11 @@ def check_entry(entry, where):
 
     where = f"{where} ({recipe} {version})"
 
+    builder = entry.get("builder", CONTAINER)
+    if not isinstance(builder, str) or builder not in RUNNERS:
+        raise Refused(f"{where}: builder has to be \"{CONTAINER}\" or \"{HOST}\", and is \"{CONTAINER}\" when left out")
+    release = HOST_RELEASE if builder == HOST else ""
+
     sets = entry.get("variants", [{}])
     if not isinstance(sets, list) or not sets or not all(isinstance(one, dict) for one in sets):
         raise Refused(f"{where}: variants has to be a list of tables, one for each build, such as [{{ libtorrent = \"2.1\" }}]")
@@ -146,7 +197,7 @@ def check_entry(entry, where):
     for variants in sets:
         for name, value in variants.items():
             if name in RESERVED:
-                raise Refused(f"{where}: '{name}' is not a variant, and a release holds container builds without patches alone")
+                raise Refused(f"{where}: '{name}' is not a variant. The builder is the entry's builder key, and a release holds no patches")
             if not full(RX_VARIANT, name):
                 raise Refused(f"{where}: '{name}' is not a variant's name")
             if not full(RX_VALUE, value):
@@ -168,8 +219,8 @@ def check_entry(entry, where):
     tag = f"{recipe}-{version}-{number}"
     builds = []
     for variants in sets:
-        for arch in RUNNERS:
-            name = build_name(recipe, version, variants, arch)
+        for arch, runner in RUNNERS[builder].items():
+            name = build_name(recipe, version, variants, arch, release)
             builds.append(
                 {
                     "tag": tag,
@@ -177,7 +228,11 @@ def check_entry(entry, where):
                     "version": version,
                     "variants": dict(sorted(variants.items())),
                     "arch": arch,
-                    "runner": RUNNERS[arch],
+                    "builder": builder,
+                    # Empty for a container build, whose program runs on
+                    # every release.
+                    "release": release,
+                    "runner": runner,
                     "name": name,
                     # Two releases of one version have builds of the same
                     # name, so the tag is in the artifact's.
@@ -191,6 +246,7 @@ def check_entry(entry, where):
         "recipe": recipe,
         "version": version,
         "number": number,
+        "builder": builder,
         "builds": builds,
     }
 
@@ -248,6 +304,7 @@ def make_plan(commit, releases, archives, tags):
                 "recipe": release["recipe"],
                 "version": release["version"],
                 "number": release["number"],
+                "builder": release["builder"],
                 "builds": [build["name"] for build in release["builds"]],
             }
         )
@@ -275,9 +332,10 @@ def command_plan(args):
     for tag in plan["published"]:
         print(f"{tag}: published already, left as it is")
     for release in plan["releases"]:
-        print(f"{release['tag']}: to build, {len(release['builds'])} builds")
-        for name in release["builds"]:
-            print(f"  {name}")
+        print(f"{release['tag']}: to build, {len(release['builds'])} builds on the {release['builder']} builder")
+        for build in plan["builds"]:
+            if build["tag"] == release["tag"]:
+                print(f"  {build['name']} on {build['runner']}")
     if not plan["releases"]:
         print("nothing to build")
 
@@ -332,7 +390,10 @@ def check_set(directory, build, commit):
         ("file", manifest.get("file"), archive),
         ("sha256", manifest.get("sha256"), digest),
         ("size", manifest.get("size"), size),
-        ("build.builder", made.get("builder"), "container"),
+        ("build.builder", made.get("builder"), build["builder"]),
+        # The release a host build was compiled on. A container build names
+        # none, and its image in place of it.
+        ("build.release", made.get("release") or "", build["release"]),
         ("build.patches", made.get("patches") or [], []),
         ("brrito.commit", brrito.get("commit"), commit),
         # True when the checkout brrito was compiled in had changes.
@@ -343,6 +404,65 @@ def check_set(directory, build, commit):
             raise Refused(f"{name}: the manifest's {field} is {json.dumps(got)}, expected {json.dumps(expected)}")
 
     return digest
+
+
+def needed_versions(readelf):
+    """The symbol versions an ELF file needs of the libraries in OLDEST, from
+    what readelf --version-info prints of it."""
+    needed = set()
+    section = ""
+    for line in readelf.splitlines():
+        if line.startswith("Version "):
+            section = line
+            continue
+        # The definitions section names what the file itself provides.
+        if "'.gnu.version_r'" not in section:
+            continue
+        match = RX_NEEDED.search(line)
+        if match:
+            needed.add((match.group(1), tuple(int(part) for part in match.group(2).split("."))))
+    return needed
+
+
+def check_libraries(archive, readelf="readelf"):
+    """Refuse a host build that needs a symbol version some release brrito
+    supports does not have."""
+    try:
+        found = read_libraries(archive, readelf)
+    except tarfile.TarError as err:
+        raise Refused(f"could not read {os.path.basename(archive)}: {err}") from err
+    if not found:
+        raise Refused(f"{os.path.basename(archive)} holds no program or library to check")
+    print(f"ELF files read: {found}. None needs a symbol version newer than the oldest release has")
+
+
+def read_libraries(archive, readelf):
+    found = 0
+    with tempfile.TemporaryDirectory() as tmp, tarfile.open(archive, "r|gz") as tar:
+        for member in tar:
+            if not member.isfile():
+                continue
+            source = tar.extractfile(member)
+            if source.read(4) != b"\x7fELF":
+                continue
+            # A file of its own name, so nothing in the archive picks where
+            # it is written.
+            path = os.path.join(tmp, "elf")
+            with open(path, "wb") as handle:
+                handle.write(b"\x7fELF")
+                shutil.copyfileobj(source, handle)
+            done = subprocess.run([readelf, "--version-info", "--wide", path], capture_output=True, text=True, check=False)
+            if done.returncode != 0:
+                raise Refused(f"readelf could not read {member.name}: {done.stderr.strip()}")
+            found += 1
+            for library, version in sorted(needed_versions(done.stdout)):
+                if version > OLDEST[library]:
+                    newest = ".".join(map(str, OLDEST[library]))
+                    raise Refused(
+                        f"{member.name} needs {library}_{'.'.join(map(str, version))}, and the oldest release brrito "
+                        f"supports has {library}_{newest}: the runner's libraries are newer than {HOST_RELEASE}'s"
+                    )
+    return found
 
 
 def command_build(args):
@@ -357,6 +477,10 @@ def command_build(args):
     command = [*args.sudo.split(), args.brrito, "build", build["recipe"], "--version", build["version"]]
     for name, value in build["variants"].items():
         command += ["--set", f"{name}={value}"]
+    # brrito build takes the container builder unless told otherwise, and
+    # refuses a recipe whose build lists the host builder alone.
+    if build["builder"] == HOST:
+        command += ["--set", f"builder={HOST}"]
     command += ["--arch", build["arch"], "--out-dir", directory, "--output", "json"]
 
     print("+ " + " ".join(command), flush=True)
@@ -389,6 +513,10 @@ def command_build(args):
     digest = check_set(directory, build, args.commit)
     if result.get("sha256") != digest:
         raise Refused(f"brrito build reported the sha256 {result.get('sha256')}, and the archive's is {digest}")
+
+    # A container build is static. A host build links the runner's libraries.
+    if build["builder"] == HOST:
+        check_libraries(os.path.join(directory, name + ".tar.gz"), args.readelf)
 
     print(f"{name}.tar.gz {digest}")
 
@@ -455,12 +583,18 @@ def check_still_listed(plan, path):
 
 def notes(release, plan, sums):
     commit = plan["brrito"]
+    if release["builder"] == HOST:
+        builder = f"the host builder on {HOST_RELEASE}"
+        names = "the release it was compiled on"
+    else:
+        builder = "the container builder"
+        names = "the builder image"
     lines = [
         f"{release['recipe']} {release['version']}, release {release['number']}.",
         "",
-        f"Compiled by `brrito build` on the container builder, from [autobrr/brrito@{commit[:12]}]"
+        f"Compiled by `brrito build` on {builder}, from [autobrr/brrito@{commit[:12]}]"
         f"(https://github.com/autobrr/brrito/commit/{commit}). "
-        "Each archive has a `.sha256` and a `.manifest.json` that names its sources and the builder image.",
+        f"Each archive has a `.sha256` and a `.manifest.json` that names its sources and {names}.",
         "",
         "| Variants | Architecture | Archive | sha256 |",
         "|---|---|---|---|",
@@ -490,6 +624,7 @@ def main(argv):
     build.add_argument("--brrito", required=True, help="the brrito to run")
     build.add_argument("--out-dir", required=True)
     build.add_argument("--sudo", default="sudo", help="what to run brrito through, empty when already root")
+    build.add_argument("--readelf", default="readelf", help="the readelf that reads a host build's programs")
     build.set_defaults(run=command_build)
 
     collect = commands.add_parser("collect", help="gather a run's builds into a directory per release")

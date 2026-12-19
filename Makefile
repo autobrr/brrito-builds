@@ -7,7 +7,7 @@ SHELL := /usr/bin/env bash
 help:
 	@grep -E '^##' $(MAKEFILE_LIST) | sed -E 's/## //'
 
-## plan: check builds.toml and print what it would build, as if nothing were published
+## plan: check builds.toml and print what it would build and on which runner, as if nothing were published
 .PHONY: plan
 plan:
 	@python3 scripts/builds.py plan --out /dev/null

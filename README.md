@@ -28,6 +28,7 @@ variants = [{ libtorrent = "1.2" }, { libtorrent = "2.1" }]
 | `version` | A version the recipe's lock has build sources for. In quotes |
 | `number` | Which release of that version this is, from 1 |
 | `variants` | One table per build, each naming every variant of the recipe. Leave the key out for a recipe without variants |
+| `builder` | `"container"` or `"host"`. Leave it out for the container builder. See [Builders](#builders) |
 
 Each entry becomes a release tagged `<recipe>-<version>-<number>`, such as `qbittorrent-5.3.1-1`. Every table in `variants` is built for amd64 and arm64, so the entry above is four builds.
 
@@ -41,13 +42,41 @@ qbittorrent-5.3.1-libtorrent-2.1-amd64.tar.gz.sha256
 qbittorrent-5.3.1-libtorrent-2.1-amd64.manifest.json
 ```
 
-The manifest names the sources, the builder image by digest and the brrito commit. A release also has one `checksums.txt` over every archive and manifest in it.
+A host build's names end with the release it was compiled on:
+
+```text
+deluge-2.2.0-libtorrent-2.1-amd64-ubuntu-22.04.tar.gz
+```
+
+The manifest names the sources, the builder image by digest or the release of a host build, and the brrito commit. A release also has one `checksums.txt` over every archive and manifest in it.
 
 ```sh
 sha256sum --check --ignore-missing checksums.txt
 ```
 
-Every build runs on brrito's container builder, never on the host builder, whose programs run on one release alone. A recipe's container build is the one written to run on every release brrito supports.
+## Builders
+
+An entry builds on brrito's container builder unless it sets `builder = "host"`.
+
+| Builder | Runners | Program |
+|---|---|---|
+| `container` | `ubuntu-24.04`, `ubuntu-24.04-arm` | Static. Runs on every release brrito supports |
+| `host` | `ubuntu-22.04`, `ubuntu-22.04-arm` | Linked to Ubuntu 22.04's libraries |
+
+Use the container builder when the recipe has one. The host builder is for a recipe that builds on the host alone, such as Deluge, whose bundled Python needs glibc. Its program links the libraries of the release it was built on, and a newer release keeps the old symbols of glibc, libstdc++ and OpenSSL 3. So it builds on Ubuntu 22.04, whose glibc, 2.35, is the oldest of the releases brrito supports. Before an entry names the host builder, show that the recipe's host build from Ubuntu 22.04 runs on the other releases. The host build also needs the release's runtime packages, which the recipe's `prebuilt` source has to install.
+
+```toml
+[[release]]
+recipe   = "deluge"
+version  = "2.2.0"
+number   = 1
+builder  = "host"
+variants = [{ libtorrent = "1.2" }, { libtorrent = "2.1" }]
+```
+
+The build job refuses a host build that needs a newer symbol version than the oldest supported release has, of glibc, libstdc++, libgcc_s or OpenSSL. That catches a runner image whose libraries moved past Ubuntu 22.04's.
+
+GitHub retires the `ubuntu-22.04` and `ubuntu-22.04-arm` runners on 2027-04-17. After that the host builder needs another place to run.
 
 ## Adding a release
 
@@ -56,7 +85,7 @@ Every build runs on brrito's container builder, never on the host builder, whose
 3. The pull request compiles every entry that has no release yet, on both architectures, and publishes nothing. A build that fails keeps its log as an artifact of the run.
 4. Once merged, the push to `main` compiles the entry again and publishes the release.
 
-`make plan` checks the list on your machine and prints what it would build. It needs Python 3.11 or later and nothing else.
+`make plan` checks the list on your machine and prints what it would build, and on which runner. It needs Python 3.11 or later and nothing else.
 
 Moving `brrito.commit` rebuilds nothing. Releases that are published stay as they are, and their manifests say which commit made them.
 
@@ -95,7 +124,7 @@ That is a pull request to `autobrr/brrito` like any other pin. The version's `[[
 [`build.yml`](.github/workflows/build.yml) runs on a pull request, on a push to `main` that changes `builds.toml`, and by hand.
 
 1. **plan** checks the list, asks GitHub which releases exist, and checks that the commit is on brrito's `main`. An empty list, or one whose releases all exist, ends the run here, green.
-2. **build** runs once per build, on `ubuntu-24.04` or `ubuntu-24.04-arm`. It compiles brrito at the pinned commit and runs `brrito build`. Then it checks the three files against the entry, the checksum and the commit, and that brrito compiled the build in this run.
+2. **build** runs once per build, on the runners of the entry's builder: `ubuntu-24.04` and `ubuntu-24.04-arm` for the container builder, `ubuntu-22.04` and `ubuntu-22.04-arm` for the host builder. It compiles brrito at the pinned commit and runs `brrito build`, with `--set builder=host` for the host builder. Then it checks the three files against the entry, the builder and its release, the checksum and the commit, and that brrito compiled the build in this run. For a host build it also checks which library versions the programs need.
 3. **publish** runs only on `main`, and only when every build passed. It checks that the list on `main` still names the releases of the run. Then it makes each release as a draft, uploads the files, downloads every one again to compare it with the file it uploaded, and publishes the draft.
 
 A run on a pull request, or one started by hand on another branch, stops after **build**. Only **publish** can write to the repo.
@@ -111,4 +140,4 @@ make test   # the tests of scripts/
 make lint   # actionlint and shellcheck, which have to be installed
 ```
 
-The steps of the workflow are in [`scripts/`](scripts), so they run the same on a laptop. `scripts/builds.py build` needs root, Podman 4.4 or later and a brrito compiled from a clean checkout.
+The steps of the workflow are in [`scripts/`](scripts), so they run the same on a laptop. `scripts/builds.py build` needs root and a brrito compiled from a clean checkout. A container build also needs Podman 4.4 or later, and a host build a machine of the release it names, with systemd, apt and `readelf`. The build command runs on Python 3.10, Ubuntu 22.04's. Reading the list needs 3.11.

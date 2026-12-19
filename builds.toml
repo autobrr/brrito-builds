@@ -31,3 +31,14 @@ number  = 1
 recipe  = "transmission"
 version = "4.1.4"
 number  = 1
+
+# Deluge builds on the host builder alone: its bundle's Python is built
+# against glibc, and the container builder is Alpine's musl. The host build
+# runs on ubuntu-22.04 runners, and a bundle built there runs on every
+# release brrito supports.
+[[release]]
+recipe   = "deluge"
+version  = "2.2.0"
+number   = 1
+builder  = "host"
+variants = [{ libtorrent = "1.2" }, { libtorrent = "2.1" }]

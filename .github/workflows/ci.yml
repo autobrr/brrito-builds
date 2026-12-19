@@ -29,6 +29,22 @@ jobs:
       - name: test the scripts
         run: make test
 
+  # A host build runs scripts/builds.py build on Ubuntu 22.04's Python 3.10,
+  # which has no tomllib, so the tests of what that job runs run there too.
+  test-host-runner:
+    name: test (ubuntu-22.04)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: test the build command
+        working-directory: test
+        run: |
+          python3 --version
+          python3 -m unittest --verbose builds_test.BuildTest builds_test.LibrariesTest
+
   # Both tools are pinned by version and SHA-256 and run directly, as brrito
   # runs gitleaks and shellcheck.
   lint:

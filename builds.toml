@@ -4,10 +4,30 @@
 [brrito]
 # The commit of autobrr/brrito that every build is compiled by. It has to be
 # on brrito's main branch.
-commit = "57792af9a7d5fb7107b490b42e3c51015b787408"
+commit = "03cc4065746d1e9a2a4f43143a2d5151b1c261c2"
 
 # [[release]]
 # recipe   = "qbittorrent"
 # version  = "5.3.1"
 # number   = 1
 # variants = [{ libtorrent = "1.2" }, { libtorrent = "2.1" }]
+
+[[release]]
+recipe  = "rtorrent"
+version = "0.16.29"
+number  = 1
+
+[[release]]
+recipe  = "rtorrent"
+version = "0.16.28"
+number  = 1
+
+[[release]]
+recipe  = "transmission"
+version = "4.1.5"
+number  = 1
+
+[[release]]
+recipe  = "transmission"
+version = "4.1.4"
+number  = 1

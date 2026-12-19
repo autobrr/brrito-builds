@@ -63,7 +63,7 @@ An entry builds on brrito's container builder unless it sets `builder = "host"`.
 | `container` | `ubuntu-24.04`, `ubuntu-24.04-arm` | Static. Runs on every release brrito supports |
 | `host` | `ubuntu-22.04`, `ubuntu-22.04-arm` | Linked to Ubuntu 22.04's libraries |
 
-Use the container builder when the recipe has one. The host builder is for a recipe that builds on the host alone, such as Deluge, whose bundled Python needs glibc. Its program links the libraries of the release it was built on, and a newer release keeps the old symbols of glibc, libstdc++ and OpenSSL 3. So it builds on Ubuntu 22.04, whose glibc, 2.35, is the oldest of the releases brrito supports. Before an entry names the host builder, show that the recipe's host build from Ubuntu 22.04 runs on the other releases. The host build also needs the release's runtime packages, which the recipe's `prebuilt` source has to install.
+Use the container builder when the recipe has one. The host builder is for a recipe that builds on the host alone, such as Deluge, whose bundled Python needs glibc. Its program links the libraries of the release it was built on, and a newer release keeps the old symbols of glibc, libstdc++ and OpenSSL 3. So it builds on Ubuntu 22.04, whose glibc, 2.35, is the oldest of the releases brrito supports. Before an entry names the host builder, show that the recipe's host build from Ubuntu 22.04 runs on the other releases. The program may need packages of the release at run time, such as Deluge's OpenSSL, which the recipe's `[apt]` has to name for its `prebuilt` source.
 
 ```toml
 [[release]]
@@ -74,9 +74,9 @@ builder  = "host"
 variants = [{ libtorrent = "1.2" }, { libtorrent = "2.1" }]
 ```
 
-The build job refuses a host build that needs a newer symbol version than the oldest supported release has, of glibc, libstdc++, libgcc_s or OpenSSL. That catches a runner image whose libraries moved past Ubuntu 22.04's.
+The build job reads every program and library in a host build's archive, and refuses one that needs a newer symbol version of glibc, libstdc++, libgcc_s or OpenSSL than the oldest supported release has. That catches a runner image whose libraries moved past Ubuntu 22.04's. For the same reason the job hides the runner's own tools in `/usr/local` from the build, so it compiles with the release's packages, as `brrito install --source build` does on a fresh machine.
 
-GitHub retires the `ubuntu-22.04` and `ubuntu-22.04-arm` runners on 2027-04-17. After that the host builder needs another place to run.
+GitHub retires the `ubuntu-22.04` and `ubuntu-22.04-arm` runners on 2027-04-17, and fails their jobs during brownouts in March and April 2027 ([runner-images#14254](https://github.com/actions/runner-images/issues/14254)). After that the host builder needs another place to run that is still Ubuntu 22.04, since the release is in the names of published files.
 
 ## Adding a release
 
@@ -140,4 +140,4 @@ make test   # the tests of scripts/
 make lint   # actionlint and shellcheck, which have to be installed
 ```
 
-The steps of the workflow are in [`scripts/`](scripts), so they run the same on a laptop. `scripts/builds.py build` needs root and a brrito compiled from a clean checkout. A container build also needs Podman 4.4 or later, and a host build a machine of the release it names, with systemd, apt and `readelf`. The build command runs on Python 3.10, Ubuntu 22.04's. Reading the list needs 3.11.
+The steps of the workflow are in [`scripts/`](scripts), so they run the same on a laptop. `scripts/builds.py build` needs root and a brrito compiled from a clean checkout. A container build also needs Podman 4.4 or later, and a host build a machine of the release it names, with systemd and apt. The build command runs on Python 3.10, Ubuntu 22.04's. Reading the list needs 3.11.

@@ -19,10 +19,10 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
-import tempfile
 
 # A commit by its whole hash. A short one or a branch could come to name
 # other code.
@@ -65,23 +65,31 @@ RUNNERS = {
 }
 
 # The release a host build is compiled on, as brrito names it from
-# /etc/os-release, and puts at the end of the build's file names.
+# /etc/os-release, and puts at the end of the build's file names. Published
+# entries are planned by those names, so when the runners above go, the host
+# builds move to another place that runs this release, or entries get a key
+# of their own for it.
 HOST_RELEASE = "ubuntu-22.04"
 
 # The newest symbol version a host build may need of each library, the
-# newest that every release brrito supports has: glibc 2.35 of Ubuntu
-# 22.04, the libstdc++ and libgcc_s of GCC 12 that Ubuntu 22.04 and Debian
-# 12 ship, and OpenSSL 3.0. A program linked to a newer one, say from a
-# runner image that took GCC from a PPA, fails to load on those releases,
-# and a published release cannot be replaced.
+# newest that every release brrito supports has on that architecture:
+# glibc 2.35 of Ubuntu 22.04, and the libstdc++ and libgcc_s of GCC 12 that
+# Ubuntu 22.04 and Debian 12 ship, whose libgcc_s on arm64 has no GCC_12.
+# OpenSSL is held to 3.0.0, which libssl has everywhere: libcrypto adds
+# 3.0.x versions that differ by release, so this is stricter than needed.
+# A program linked to a newer library, say from a runner image that took GCC
+# from a PPA, fails to load on those releases, and a published release
+# cannot be replaced.
 OLDEST = {
-    "GLIBC": (2, 35),
-    "GLIBCXX": (3, 4, 30),
-    "CXXABI": (1, 3, 13),
-    "GCC": (12, 0, 0),
-    "OPENSSL": (3, 0, 0),
+    "amd64": {"GLIBC": (2, 35), "GLIBCXX": (3, 4, 30), "CXXABI": (1, 3, 13), "GCC": (12, 0, 0), "OPENSSL": (3, 0, 0)},
+    "arm64": {"GLIBC": (2, 35), "GLIBCXX": (3, 4, 30), "CXXABI": (1, 3, 13), "GCC": (11, 0), "OPENSSL": (3, 0, 0)},
 }
-RX_NEEDED = re.compile(r"\bName: (" + "|".join(OLDEST) + r")_([0-9]+(?:\.[0-9]+)*)\b")
+RX_NEEDED = re.compile(r"(GLIBC|GLIBCXX|CXXABI|GCC|OPENSSL)_([0-9]+(?:\.[0-9]+)*)")
+
+# ELF's e_machine of each architecture.
+MACHINES = {"amd64": 62, "arm64": 183}
+
+SHT_GNU_VERNEED = 0x6FFFFFFE
 
 SUFFIXES = (".tar.gz", ".tar.gz.sha256", ".manifest.json")
 
@@ -406,63 +414,87 @@ def check_set(directory, build, commit):
     return digest
 
 
-def needed_versions(readelf):
-    """The symbol versions an ELF file needs of the libraries in OLDEST, from
-    what readelf --version-info prints of it."""
+def needed_versions(data):
+    """The machine an ELF file is for, and the symbol versions it needs of
+    the libraries in OLDEST, from its .gnu.version_r section. Raises
+    ValueError for a file it cannot read."""
+    if data[4:6] != b"\x02\x01":
+        raise ValueError("it is not a 64-bit little-endian ELF file")
+    (machine,) = struct.unpack_from("<H", data, 18)
+    (shoff,) = struct.unpack_from("<Q", data, 0x28)
+    shentsize, shnum = struct.unpack_from("<HH", data, 0x3A)
+    if not shoff or not shnum:
+        raise ValueError("it has no section headers")
+    # sh_type, sh_offset, sh_size, sh_link and sh_info of each section.
+    sections = []
+    for index in range(shnum):
+        fields = struct.unpack_from("<IIQQQQII", data, shoff + index * shentsize)
+        sections.append((fields[1], fields[4], fields[5], fields[6], fields[7]))
+
     needed = set()
-    section = ""
-    for line in readelf.splitlines():
-        if line.startswith("Version "):
-            section = line
+    for kind, offset, size, link, count in sections:
+        if kind != SHT_GNU_VERNEED:
             continue
-        # The definitions section names what the file itself provides.
-        if "'.gnu.version_r'" not in section:
-            continue
-        match = RX_NEEDED.search(line)
-        if match:
-            needed.add((match.group(1), tuple(int(part) for part in match.group(2).split("."))))
-    return needed
+        _, strings, strings_size, _, _ = sections[link]
+
+        def name(at):
+            start = strings + at
+            end = data.index(b"\0", start, strings + strings_size)
+            return data[start:end].decode("ascii", "replace")
+
+        # Each entry is one library, with an aux entry per version of it.
+        # An entry takes 16 bytes, which bounds a count that loops.
+        entry = offset
+        for _ in range(min(count, len(data) // 16)):
+            _, aux_count, _, aux, following = struct.unpack_from("<HHIII", data, entry)
+            at = entry + aux
+            for _ in range(aux_count):
+                _, _, _, version, next_aux = struct.unpack_from("<IHHII", data, at)
+                match = RX_NEEDED.fullmatch(name(version))
+                if match:
+                    needed.add((match.group(1), tuple(int(part) for part in match.group(2).split("."))))
+                if not next_aux:
+                    break
+                at += next_aux
+            if not following:
+                break
+            entry += following
+    return machine, needed
 
 
-def check_libraries(archive, readelf="readelf"):
-    """Refuse a host build that needs a symbol version some release brrito
-    supports does not have."""
+def check_libraries(archive, arch):
+    """Refuse a host build with a program or library that needs a symbol
+    version some release brrito supports does not have."""
+    found = 0
     try:
-        found = read_libraries(archive, readelf)
+        with tarfile.open(archive, "r|gz") as tar:
+            for member in tar:
+                if not member.isfile():
+                    continue
+                source = tar.extractfile(member)
+                head = source.read(4)
+                if head != b"\x7fELF":
+                    continue
+                found += 1
+                try:
+                    machine, needed = needed_versions(head + source.read())
+                except (ValueError, IndexError, struct.error) as err:
+                    raise Refused(f"could not read the ELF file {member.name}: {err}") from err
+                if machine != MACHINES[arch]:
+                    raise Refused(f"{member.name} is an ELF file for machine {machine}, not for {arch}")
+                for library, version in sorted(needed):
+                    oldest = OLDEST[arch][library]
+                    if version > oldest:
+                        raise Refused(
+                            f"{member.name} needs {library}_{'.'.join(map(str, version))}, and the oldest release brrito "
+                            f"supports has {library}_{'.'.join(map(str, oldest))} on {arch}: "
+                            f"the runner's libraries are newer than {HOST_RELEASE}'s"
+                        )
     except tarfile.TarError as err:
         raise Refused(f"could not read {os.path.basename(archive)}: {err}") from err
     if not found:
         raise Refused(f"{os.path.basename(archive)} holds no program or library to check")
     print(f"ELF files read: {found}. None needs a symbol version newer than the oldest release has")
-
-
-def read_libraries(archive, readelf):
-    found = 0
-    with tempfile.TemporaryDirectory() as tmp, tarfile.open(archive, "r|gz") as tar:
-        for member in tar:
-            if not member.isfile():
-                continue
-            source = tar.extractfile(member)
-            if source.read(4) != b"\x7fELF":
-                continue
-            # A file of its own name, so nothing in the archive picks where
-            # it is written.
-            path = os.path.join(tmp, "elf")
-            with open(path, "wb") as handle:
-                handle.write(b"\x7fELF")
-                shutil.copyfileobj(source, handle)
-            done = subprocess.run([readelf, "--version-info", "--wide", path], capture_output=True, text=True, check=False)
-            if done.returncode != 0:
-                raise Refused(f"readelf could not read {member.name}: {done.stderr.strip()}")
-            found += 1
-            for library, version in sorted(needed_versions(done.stdout)):
-                if version > OLDEST[library]:
-                    newest = ".".join(map(str, OLDEST[library]))
-                    raise Refused(
-                        f"{member.name} needs {library}_{'.'.join(map(str, version))}, and the oldest release brrito "
-                        f"supports has {library}_{newest}: the runner's libraries are newer than {HOST_RELEASE}'s"
-                    )
-    return found
 
 
 def command_build(args):
@@ -516,7 +548,7 @@ def command_build(args):
 
     # A container build is static. A host build links the runner's libraries.
     if build["builder"] == HOST:
-        check_libraries(os.path.join(directory, name + ".tar.gz"), args.readelf)
+        check_libraries(os.path.join(directory, name + ".tar.gz"), build["arch"])
 
     print(f"{name}.tar.gz {digest}")
 
@@ -624,7 +656,6 @@ def main(argv):
     build.add_argument("--brrito", required=True, help="the brrito to run")
     build.add_argument("--out-dir", required=True)
     build.add_argument("--sudo", default="sudo", help="what to run brrito through, empty when already root")
-    build.add_argument("--readelf", default="readelf", help="the readelf that reads a host build's programs")
     build.set_defaults(run=command_build)
 
     collect = commands.add_parser("collect", help="gather a run's builds into a directory per release")

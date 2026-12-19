@@ -128,6 +128,21 @@ jobs:
             sudo apt-get install --yes podman
           fi
           sudo podman version
+      # The runner image puts tools of its own in /usr/local, such as a
+      # newer CMake, and systemd's PATH, which the host builder's unit
+      # gets, looks there before /usr/bin. An empty /usr/local over it has
+      # the build use the release's packages, as on a fresh machine.
+      - name: hide the runner's /usr/local from the build
+        if: matrix.build.builder == 'host'
+        run: |
+          sudo mkdir /srv/empty-usr-local
+          sudo mkdir /srv/empty-usr-local/{bin,etc,games,include,lib,man,sbin,share,src}
+          sudo mount --bind /srv/empty-usr-local /usr/local
+          if [[ -n $(sudo find /usr/local -mindepth 2 -print -quit) ]]; then
+            echo "Error: /usr/local is not empty" >&2
+            exit 1
+          fi
+          echo "cmake is $(command -v cmake || echo missing), and apt installs its own for the build"
       - name: brrito build
         env:
           BUILD: ${{ toJSON(matrix.build) }}
